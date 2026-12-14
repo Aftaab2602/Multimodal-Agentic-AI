@@ -189,7 +189,7 @@ By combining language models, document retrieval, image understanding, web resea
 
 ---
 
-**Academic Project:** MSc Intelligent Systems  
+**Academic Project:** Intelligent Systems Coursework  
 **Project Category:** Artificial Intelligence / Multi-Agent Systems  
 **Primary Framework:** LangGraph  
 **Application Interface:** Streamlit
