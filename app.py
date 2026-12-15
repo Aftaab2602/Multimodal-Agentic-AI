@@ -1,4 +1,5 @@
 
+
 import streamlit as st
 import sys
 import uuid
@@ -9,7 +10,12 @@ from pathlib import Path
 # 1. PROJECT CONFIGURATION
 # ==================================================
 
-PROJECT_DIR = Path("/content/Multimodal_Agentic_AI")
+PROJECT_DIR = Path("/kaggle/working/Multimodal_Agentic_AI")
+
+if not PROJECT_DIR.exists():
+    raise FileNotFoundError(
+        f"Project directory not found: {PROJECT_DIR}"
+    )
 
 sys.path.insert(0, str(PROJECT_DIR))
 
@@ -55,15 +61,10 @@ initialise_session_state()
 
 
 # ==================================================
-# 4. HELPER FUNCTIONS
+# 4. FILE UPLOAD MANAGEMENT
 # ==================================================
 
 def save_uploaded_file(uploaded_file):
-    """
-    Save an uploaded file using a unique filename.
-    This prevents files with identical names from
-    overwriting each other.
-    """
 
     original_name = Path(uploaded_file.name).name
     extension = Path(original_name).suffix.lower()
@@ -88,9 +89,7 @@ def save_uploaded_file(uploaded_file):
         return None
 
     unique_name = (
-        uuid.uuid4().hex
-        + "_"
-        + original_name
+        uuid.uuid4().hex + "_" + original_name
     )
 
     file_path = UPLOAD_DIR / unique_name
@@ -105,13 +104,20 @@ def save_uploaded_file(uploaded_file):
     }
 
 
-def get_conversation_context():
-    """
-    Build context using recent conversation messages.
+def get_attachment_paths(attachment_type):
 
-    The current user message is excluded because this
-    function is called before saving that message.
-    """
+    return [
+        item["path"]
+        for item in st.session_state.active_attachments
+        if item["type"] == attachment_type
+    ]
+
+
+# ==================================================
+# 5. CONVERSATION MANAGEMENT
+# ==================================================
+
+def get_conversation_context():
 
     recent_messages = st.session_state.messages[-10:]
 
@@ -129,15 +135,22 @@ def get_conversation_context():
     return "\n".join(context_parts)
 
 
-def display_sources(sources):
-    """
-    Display document sources and web references.
-    """
+def clear_conversation():
 
-    if not sources:
+    st.session_state.messages = []
+
+    st.session_state.session_id = str(uuid.uuid4())
+
+
+# ==================================================
+# 6. SOURCE DISPLAY
+# ==================================================
+
+def display_sources(sources):
+
+    if not sources or not isinstance(sources, list):
         return
 
-    # Remove duplicate source entries while preserving order.
     unique_sources = []
     seen_sources = set()
 
@@ -178,6 +191,7 @@ def display_sources(sources):
 
                 if url:
                     st.markdown(f"- [{title}]({url})")
+
                 else:
                     st.write(f"- {title}")
 
@@ -185,19 +199,16 @@ def display_sources(sources):
                 st.write(f"- {source}")
 
 
+# ==================================================
+# 7. WORKFLOW EXECUTION
+# ==================================================
+
 def run_workflow(
     user_request,
     conversation_context="",
     uploaded_file_type=None,
     extra_state=None
 ):
-    """
-    Execute the LangGraph workflow once for the
-    current user request.
-
-    The original user request is passed unchanged
-    so the orchestrator can select the appropriate agent.
-    """
 
     initial_state = {
 
@@ -239,26 +250,16 @@ def run_workflow(
     return result
 
 
-def get_attachment_paths(attachment_type):
-    """
-    Return paths for all currently active attachments
-    belonging to a particular file type.
-    """
-
-    return [
-        item["path"]
-        for item in st.session_state.active_attachments
-        if item["type"] == attachment_type
-    ]
-
+# ==================================================
+# 8. DOCUMENT INGESTION TRACKING
+# ==================================================
 
 def update_ingested_files(result, documents_to_ingest):
-    """
-    Mark documents as ingested only when the workflow
-    reports successful ingestion for those documents.
-    """
 
-    ingestion_results = result.get("ingestion_results", [])
+    ingestion_results = result.get(
+        "ingestion_results",
+        []
+    )
 
     if not isinstance(ingestion_results, list):
         return
@@ -285,11 +286,11 @@ def update_ingested_files(result, documents_to_ingest):
                 )
 
 
+# ==================================================
+# 9. AGENT DISPLAY
+# ==================================================
+
 def get_agent_display_name(agent_name):
-    """
-    Convert the selected agent identifier into
-    a readable display name.
-    """
 
     names = {
         "document": "Document",
@@ -306,7 +307,7 @@ def get_agent_display_name(agent_name):
 
 
 # ==================================================
-# 5. MAIN APPLICATION HEADER
+# 10. MAIN APPLICATION HEADER
 # ==================================================
 
 st.title("🤖 Multimodal Agentic AI Assistant")
@@ -319,32 +320,24 @@ st.caption(
 
 
 # ==================================================
-# 6. SIDEBAR CONTROLS
+# 11. SIDEBAR CONTROLS
 # ==================================================
 
 st.sidebar.title("Assistant Controls")
 
 
-# ----------------------------------------------
 # Clear conversation
-# ----------------------------------------------
 
 if st.sidebar.button(
     "Clear Conversation",
     use_container_width=True
 ):
 
-    st.session_state.messages = []
-
-    # Start a new LangGraph conversation thread.
-    st.session_state.session_id = str(uuid.uuid4())
-
+    clear_conversation()
     st.rerun()
 
 
-# ----------------------------------------------
 # Clear attachments
-# ----------------------------------------------
 
 if st.sidebar.button(
     "Clear Attachments",
@@ -352,14 +345,13 @@ if st.sidebar.button(
 ):
 
     st.session_state.active_attachments = []
-
     st.session_state.ingested_files = set()
 
     st.rerun()
 
 
 # ==================================================
-# 7. ACTIVE ATTACHMENTS
+# 12. ACTIVE ATTACHMENTS
 # ==================================================
 
 st.sidebar.markdown("---")
@@ -372,10 +364,11 @@ if attachments:
 
     for attachment in attachments:
 
-        if attachment["type"] == "document":
-            icon = "📄"
-        else:
-            icon = "🖼️"
+        icon = (
+            "📄"
+            if attachment["type"] == "document"
+            else "🖼️"
+        )
 
         col1, col2 = st.sidebar.columns([5, 1])
 
@@ -416,14 +409,14 @@ else:
 
 
 # ==================================================
-# 8. CODING ASSISTANCE SETTINGS
+# 13. CODING ASSISTANCE SETTINGS
 # ==================================================
 
 st.sidebar.markdown("---")
 
 st.sidebar.subheader("Coding Assistance")
 
-language = st.sidebar.selectbox(
+st.sidebar.selectbox(
     "Programming language",
     [
         "Python",
@@ -443,7 +436,7 @@ code_input = st.sidebar.text_area(
 
 
 # ==================================================
-# 9. AVAILABLE AGENTS
+# 14. AVAILABLE AGENTS
 # ==================================================
 
 st.sidebar.markdown("---")
@@ -458,7 +451,7 @@ st.sidebar.write("💬 General Agent")
 
 
 # ==================================================
-# 10. DISPLAY CHAT HISTORY
+# 15. DISPLAY CHAT HISTORY
 # ==================================================
 
 for message in st.session_state.messages:
@@ -487,7 +480,7 @@ for message in st.session_state.messages:
 
 
 # ==================================================
-# 11. CHAT INPUT WITH MULTIPLE FILE UPLOADS
+# 16. CHAT INPUT AND FILE UPLOAD
 # ==================================================
 
 chat_input = st.chat_input(
@@ -508,23 +501,29 @@ chat_input = st.chat_input(
 
 
 # ==================================================
-# 12. PROCESS USER MESSAGE
+# 17. PROCESS USER MESSAGE
 # ==================================================
 
 if chat_input:
 
-    user_query = (chat_input.text or "").strip()
+    user_query = (
+        chat_input.text or ""
+    ).strip()
 
-    newly_uploaded_files = chat_input.files or []
+    newly_uploaded_files = (
+        chat_input.files or []
+    )
 
 
     # ----------------------------------------------
-    # 12.1 SAVE NEW ATTACHMENTS
+    # 17.1 SAVE NEW ATTACHMENTS
     # ----------------------------------------------
 
     for uploaded_file in newly_uploaded_files:
 
-        saved_file = save_uploaded_file(uploaded_file)
+        saved_file = save_uploaded_file(
+            uploaded_file
+        )
 
         if saved_file is None:
 
@@ -540,7 +539,7 @@ if chat_input:
 
 
     # ----------------------------------------------
-    # 12.2 HANDLE ATTACHMENT-ONLY MESSAGES
+    # 17.2 HANDLE ATTACHMENT-ONLY MESSAGES
     # ----------------------------------------------
 
     if not user_query:
@@ -579,20 +578,24 @@ if chat_input:
 
 
     # ----------------------------------------------
-    # 12.3 GET ACTIVE ATTACHMENTS
+    # 17.3 COLLECT ACTIVE ATTACHMENTS
     # ----------------------------------------------
 
     active_attachments = (
         st.session_state.active_attachments
     )
 
-    document_paths = get_attachment_paths("document")
+    document_paths = get_attachment_paths(
+        "document"
+    )
 
-    image_paths = get_attachment_paths("image")
+    image_paths = get_attachment_paths(
+        "image"
+    )
 
 
     # ----------------------------------------------
-    # 12.4 IDENTIFY UPLOADED FILE TYPES
+    # 17.4 IDENTIFY FILE TYPES
     # ----------------------------------------------
 
     file_types = []
@@ -611,14 +614,14 @@ if chat_input:
 
 
     # ----------------------------------------------
-    # 12.5 PREPARE CONVERSATION CONTEXT
+    # 17.5 PREPARE CONVERSATION CONTEXT
     # ----------------------------------------------
 
     conversation_context = get_conversation_context()
 
 
     # ----------------------------------------------
-    # 12.6 PREPARE ATTACHMENT INFORMATION
+    # 17.6 PREPARE ATTACHMENT INFORMATION
     # ----------------------------------------------
 
     attachment_names = [
@@ -626,7 +629,6 @@ if chat_input:
         for item in active_attachments
     ]
 
-    # Only newly uploaded documents need ingestion.
     documents_to_ingest = [
 
         path
@@ -638,7 +640,7 @@ if chat_input:
 
 
     # ----------------------------------------------
-    # 12.7 SAVE USER MESSAGE
+    # 17.7 SAVE USER MESSAGE
     # ----------------------------------------------
 
     st.session_state.messages.append({
@@ -650,7 +652,6 @@ if chat_input:
         "attachments": attachment_names
 
     })
-
 
     with st.chat_message("user"):
 
@@ -665,7 +666,7 @@ if chat_input:
 
 
     # ==================================================
-    # 13. EXECUTE MULTI-AGENT WORKFLOW
+    # 18. EXECUTE MULTI-AGENT WORKFLOW
     # ==================================================
 
     with st.chat_message("assistant"):
@@ -676,9 +677,7 @@ if chat_input:
 
             try:
 
-                # --------------------------------------
                 # Prepare workflow state
-                # --------------------------------------
 
                 extra_state = {
 
@@ -695,9 +694,7 @@ if chat_input:
                 }
 
 
-                # --------------------------------------
-                # Execute the workflow ONCE
-                # --------------------------------------
+                # Execute workflow once
 
                 result = run_workflow(
 
@@ -713,13 +710,16 @@ if chat_input:
 
 
                 # --------------------------------------
-                # Extract workflow response
+                # EXTRACT WORKFLOW RESPONSE
                 # --------------------------------------
 
                 final_answer = result.get(
                     "response",
                     "The workflow did not return a response."
                 )
+
+                if not isinstance(final_answer, str):
+                    final_answer = str(final_answer)
 
                 selected_agent = result.get(
                     "selected_agent",
@@ -731,9 +731,12 @@ if chat_input:
                     []
                 )
 
+                if not isinstance(sources, list):
+                    sources = []
+
 
                 # --------------------------------------
-                # Update document ingestion status
+                # UPDATE INGESTION TRACKING
                 # --------------------------------------
 
                 update_ingested_files(
@@ -743,15 +746,13 @@ if chat_input:
 
 
                 # --------------------------------------
-                # Display final response
+                # DISPLAY RESPONSE
                 # --------------------------------------
 
                 st.markdown(final_answer)
 
 
-                # --------------------------------------
                 # Display selected agent
-                # --------------------------------------
 
                 handled_by = get_agent_display_name(
                     selected_agent
@@ -762,9 +763,7 @@ if chat_input:
                 )
 
 
-                # --------------------------------------
                 # Display workflow status
-                # --------------------------------------
 
                 workflow_status = result.get(
                     "status",
@@ -773,22 +772,23 @@ if chat_input:
 
                 if workflow_status == "success":
 
-                    st.success("Request completed successfully.")
+                    st.success(
+                        "Request completed successfully."
+                    )
 
                 elif workflow_status == "error":
 
-                    st.warning("The workflow encountered an issue.")
+                    st.warning(
+                        "The workflow encountered an issue."
+                    )
 
-                # --------------------------------------
-                # Display retrieved sources
-                # --------------------------------------
+
+                # Display sources
 
                 display_sources(sources)
 
 
-                # --------------------------------------
                 # Save assistant response
-                # --------------------------------------
 
                 st.session_state.messages.append({
 
