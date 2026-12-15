@@ -1,4 +1,3 @@
-
 from typing import TypedDict, Optional
 from pathlib import Path
 
@@ -47,7 +46,7 @@ class AgentState(TypedDict, total=False):
     # Previous conversation context
     conversation_context: Optional[str]
 
-    # Information about uploaded attachments
+    # Uploaded attachment information
     uploaded_file_type: Optional[str]
 
     # Multiple document support
@@ -85,6 +84,15 @@ class AgentState(TypedDict, total=False):
 # 3. HELPER FUNCTIONS
 # ==================================================
 
+VALID_AGENTS = {
+    "document",
+    "vision",
+    "web",
+    "coding",
+    "general"
+}
+
+
 def normalise_result(result):
     """
     Convert different specialist agent outputs
@@ -100,10 +108,17 @@ def normalise_result(result):
             or ""
         )
 
+        sources = result.get("sources", [])
+
+        if not isinstance(sources, list):
+            sources = []
+
+        status = result.get("status", "success")
+
         return {
             "response": str(answer),
-            "sources": result.get("sources", []),
-            "status": result.get("status", "success")
+            "sources": sources,
+            "status": str(status)
         }
 
     return {
@@ -140,6 +155,31 @@ def get_unique_paths(paths):
     return unique_paths
 
 
+def get_user_request(state):
+    """
+    Safely retrieve the current user request.
+    """
+
+    request = state.get("user_request", "")
+
+    if not isinstance(request, str):
+        return ""
+
+    return request.strip()
+
+
+def create_error_result(message, status="error"):
+    """
+    Create a standardised error response.
+    """
+
+    return {
+        "response": str(message),
+        "sources": [],
+        "status": status
+    }
+
+
 # ==================================================
 # 4. ORCHESTRATOR NODE
 # ==================================================
@@ -148,15 +188,17 @@ def orchestrator_node(state: AgentState):
     """
     Analyse the user's request and select
     the most appropriate specialist agent.
-
-    Uploaded files do not automatically determine
-    which agent should handle the request.
     """
 
-    user_request = state.get(
-        "user_request",
-        ""
-    )
+    user_request = get_user_request(state)
+
+    if not user_request:
+
+        return {
+            "selected_agent": "general",
+            "response": "Please enter a question or request.",
+            "status": "input_required"
+        }
 
     conversation_context = state.get(
         "conversation_context",
@@ -165,26 +207,26 @@ def orchestrator_node(state: AgentState):
 
     uploaded_file_type = state.get(
         "uploaded_file_type",
-        "No uploaded files"
+        "No uploaded files."
     )
 
-    # Ask the Orchestrator to classify the request.
+    try:
 
-    selected_agent = classify_request(
-        user_request=user_request,
-        conversation_context=conversation_context,
-        uploaded_file_type=uploaded_file_type
-    )
+        selected_agent = classify_request(
+            user_request=user_request,
+            conversation_context=conversation_context,
+            uploaded_file_type=uploaded_file_type
+        )
 
-    valid_agents = {
-        "document",
-        "vision",
-        "web",
-        "coding",
-        "general"
-    }
+        if selected_agent not in VALID_AGENTS:
+            selected_agent = "general"
 
-    if selected_agent not in valid_agents:
+    except Exception as error:
+
+        print(
+            f"Orchestrator classification failed: {error}"
+        )
+
         selected_agent = "general"
 
     print(
@@ -208,13 +250,13 @@ def document_node(state: AgentState):
     the question is answered using document retrieval.
     """
 
-    # Collect all currently available document paths.
+    user_request = get_user_request(state)
 
     document_paths = get_unique_paths(
         state.get("document_paths", [])
     )
 
-    # Support the previous single-document workflow.
+    # Support previous single-document workflow.
 
     legacy_document_path = state.get("document_path")
 
@@ -224,13 +266,11 @@ def document_node(state: AgentState):
             document_paths + [legacy_document_path]
         )
 
-    # Collect documents that need ingestion.
-
     documents_to_ingest = get_unique_paths(
         state.get("documents_to_ingest", [])
     )
 
-    # Support the previous ingestion flag.
+    # Support previous ingestion flag.
 
     if (
         legacy_document_path
@@ -241,7 +281,7 @@ def document_node(state: AgentState):
             documents_to_ingest + [legacy_document_path]
         )
 
-    # Include new documents in the available document list.
+    # Include new documents in available document list.
 
     document_paths = get_unique_paths(
         document_paths + documents_to_ingest
@@ -253,16 +293,12 @@ def document_node(state: AgentState):
 
     if not document_paths:
 
-        return {
-            "response": (
-                "Please upload a PDF or DOCX document "
-                "so that the Document Agent can answer "
-                "your question."
-            ),
-            "sources": [],
-            "ingestion_results": [],
-            "status": "input_required"
-        }
+        return create_error_result(
+            "Please upload a PDF or DOCX document "
+            "so that the Document Agent can answer "
+            "your question.",
+            "input_required"
+        )
 
     # --------------------------------------------------
     # VALIDATE DOCUMENT PATHS
@@ -276,22 +312,20 @@ def document_node(state: AgentState):
 
     if missing_documents:
 
-        return {
-            "response": (
-                "Some document files are no longer available "
-                "in the current session. Please upload them again: "
-                + ", ".join(
-                    Path(path).name
-                    for path in missing_documents
-                )
-            ),
-            "sources": [],
-            "ingestion_results": [],
-            "status": "input_required"
-        }
+        missing_names = [
+            Path(path).name
+            for path in missing_documents
+        ]
+
+        return create_error_result(
+            "Some document files are unavailable. "
+            "Please upload them again: "
+            + ", ".join(missing_names),
+            "input_required"
+        )
 
     # --------------------------------------------------
-    # INGEST ALL NEW DOCUMENTS IN ONE BATCH
+    # INGEST NEW DOCUMENTS
     # --------------------------------------------------
 
     ingestion_results = []
@@ -305,9 +339,6 @@ def document_node(state: AgentState):
                 f"Ingesting {len(documents_to_ingest)} document(s)..."
             )
 
-            # Important: ingest all documents together.
-            # This preserves the active document batch.
-
             ingestion_result = ingest_document(
                 documents_to_ingest
             )
@@ -316,15 +347,21 @@ def document_node(state: AgentState):
                 ingestion_result
             )
 
-            failed_ingestions = ingestion_result.get(
-                "failed_documents",
-                []
-            )
+            if isinstance(ingestion_result, dict):
 
-            successful_count = ingestion_result.get(
-                "total_successful",
-                0
-            )
+                failed_ingestions = ingestion_result.get(
+                    "failed_documents",
+                    []
+                )
+
+                successful_count = ingestion_result.get(
+                    "total_successful",
+                    0
+                )
+
+            else:
+
+                successful_count = 0
 
             if successful_count == 0:
 
@@ -357,12 +394,8 @@ def document_node(state: AgentState):
             }
 
     # --------------------------------------------------
-    # PREPARE UNIQUE DOCUMENT IDENTIFIERS
+    # PREPARE DOCUMENT IDENTIFIERS
     # --------------------------------------------------
-
-    # Use document IDs instead of filenames.
-    # This prevents retrieval from unrelated documents
-    # that happen to have the same filename.
 
     try:
 
@@ -388,7 +421,7 @@ def document_node(state: AgentState):
         }
 
     # --------------------------------------------------
-    # ANSWER USING DOCUMENT COLLECTION
+    # RETRIEVE DOCUMENT INFORMATION
     # --------------------------------------------------
 
     try:
@@ -399,7 +432,7 @@ def document_node(state: AgentState):
         )
 
         result = answer_document_question(
-            question=state["user_request"],
+            question=user_request,
             top_k=12,
             document_ids=document_ids
         )
@@ -458,11 +491,13 @@ def vision_node(state: AgentState):
     Analyse one or multiple uploaded images.
     """
 
+    user_request = get_user_request(state)
+
     image_paths = get_unique_paths(
         state.get("image_paths", [])
     )
 
-    # Support the previous single-image workflow.
+    # Support previous single-image workflow.
 
     legacy_image_path = state.get("image_path")
 
@@ -478,16 +513,11 @@ def vision_node(state: AgentState):
 
     if not image_paths:
 
-        return {
-            "response": (
-                "Please upload an image so that the "
-                "Vision Agent can analyse it."
-            ),
-            "sources": [],
-            "status": "input_required"
-        }
-
-    # Check that all image files are available.
+        return create_error_result(
+            "Please upload an image so that the "
+            "Vision Agent can analyse it.",
+            "input_required"
+        )
 
     missing_images = [
         path
@@ -497,18 +527,17 @@ def vision_node(state: AgentState):
 
     if missing_images:
 
-        return {
-            "response": (
-                "Some image files are unavailable. "
-                "Please upload them again: "
-                + ", ".join(
-                    Path(path).name
-                    for path in missing_images
-                )
-            ),
-            "sources": [],
-            "status": "input_required"
-        }
+        missing_names = [
+            Path(path).name
+            for path in missing_images
+        ]
+
+        return create_error_result(
+            "Some image files are unavailable. "
+            "Please upload them again: "
+            + ", ".join(missing_names),
+            "input_required"
+        )
 
     # --------------------------------------------------
     # ANALYSE IMAGES
@@ -520,26 +549,21 @@ def vision_node(state: AgentState):
             f"Analysing {len(image_paths)} image(s)..."
         )
 
-        # Use the multiple-image function when
-        # more than one image is supplied.
-
         if len(image_paths) > 1:
 
             result = analyze_images(
                 image_paths=image_paths,
-                question=state["user_request"]
+                question=user_request
             )
 
         else:
 
             result = analyze_image(
                 image_path=image_paths[0],
-                question=state["user_request"]
+                question=user_request
             )
 
         output = normalise_result(result)
-
-        # Record the image filenames in the response.
 
         image_names = [
             Path(path).name
@@ -559,14 +583,13 @@ def vision_node(state: AgentState):
 
     except Exception as error:
 
-        return {
-            "response": (
-                "Image analysis failed: "
-                + str(error)
-            ),
-            "sources": [],
-            "status": "error"
-        }
+        print(
+            f"Vision analysis failed: {error}"
+        )
+
+        return create_error_result(
+            "Image analysis failed: " + str(error)
+        )
 
 
 # ==================================================
@@ -584,7 +607,7 @@ def web_node(state: AgentState):
         print("Web Research Agent started.")
 
         result = research_topic(
-            query=state["user_request"],
+            query=get_user_request(state),
             max_results=5
         )
 
@@ -596,14 +619,13 @@ def web_node(state: AgentState):
 
     except Exception as error:
 
-        return {
-            "response": (
-                "Web research failed: "
-                + str(error)
-            ),
-            "sources": [],
-            "status": "error"
-        }
+        print(
+            f"Web research failed: {error}"
+        )
+
+        return create_error_result(
+            "Web research failed: " + str(error)
+        )
 
 
 # ==================================================
@@ -616,10 +638,7 @@ def coding_node(state: AgentState):
     explanation, debugging and code review.
     """
 
-    user_request = state.get(
-        "user_request",
-        ""
-    )
+    user_request = get_user_request(state)
 
     code = state.get("code")
 
@@ -635,95 +654,116 @@ def coding_node(state: AgentState):
 
     request_lower = user_request.lower()
 
-    # --------------------------------------------------
-    # DEBUG CODE WHEN AN ERROR IS PROVIDED
-    # --------------------------------------------------
+    if not user_request:
 
-    if code and error_message:
-
-        result = debug_code(
-            code,
-            error_message
+        return create_error_result(
+            "Please provide a programming request.",
+            "input_required"
         )
 
-    # --------------------------------------------------
-    # DEBUG OR FIX CODE
-    # --------------------------------------------------
+    try:
 
-    elif code and any(
-        word in request_lower
-        for word in [
-            "debug",
-            "fix",
-            "error",
-            "bug",
-            "correct"
-        ]
-    ):
+        # --------------------------------------------------
+        # DEBUG CODE
+        # --------------------------------------------------
 
-        result = debug_code(
-            code,
-            error_message
-        )
+        if code and error_message:
 
-    # --------------------------------------------------
-    # REVIEW EXISTING CODE
-    # --------------------------------------------------
-
-    elif code and any(
-        word in request_lower
-        for word in [
-            "review",
-            "evaluate",
-            "quality",
-            "improve",
-            "optimise",
-            "optimize"
-        ]
-    ):
-
-        result = review_code(code)
-
-    # --------------------------------------------------
-    # EXPLAIN EXISTING CODE
-    # --------------------------------------------------
-
-    elif code and any(
-        word in request_lower
-        for word in [
-            "explain",
-            "understand",
-            "what does",
-            "how does"
-        ]
-    ):
-
-        result = explain_code(code)
-
-    # --------------------------------------------------
-    # GENERATE NEW CODE
-    # --------------------------------------------------
-
-    else:
-
-        requirement = user_request
-
-        # Include supplied code as additional context
-        # when generating or modifying a solution.
-
-        if code:
-
-            requirement += (
-                "\n\nExisting code:\n"
-                + code
+            result = debug_code(
+                code,
+                error_message
             )
 
-        result = generate_code(
-            requirement=requirement,
-            language=language
+        # --------------------------------------------------
+        # DEBUG OR FIX CODE
+        # --------------------------------------------------
+
+        elif code and any(
+            word in request_lower
+            for word in [
+                "debug",
+                "fix",
+                "error",
+                "bug",
+                "correct"
+            ]
+        ):
+
+            result = debug_code(
+                code,
+                error_message
+            )
+
+        # --------------------------------------------------
+        # REVIEW CODE
+        # --------------------------------------------------
+
+        elif code and any(
+            word in request_lower
+            for word in [
+                "review",
+                "evaluate",
+                "quality",
+                "improve",
+                "optimise",
+                "optimize"
+            ]
+        ):
+
+            result = review_code(code)
+
+        # --------------------------------------------------
+        # EXPLAIN CODE
+        # --------------------------------------------------
+
+        elif code and any(
+            word in request_lower
+            for word in [
+                "explain",
+                "understand",
+                "what does",
+                "how does"
+            ]
+        ):
+
+            result = explain_code(code)
+
+        # --------------------------------------------------
+        # GENERATE CODE
+        # --------------------------------------------------
+
+        else:
+
+            requirement = user_request
+
+            if code:
+
+                requirement += (
+                    "\n\nExisting code:\n"
+                    + code
+                )
+
+            result = generate_code(
+                requirement=requirement,
+                language=language
+            )
+
+        output = normalise_result(result)
+
+        print("Coding Agent completed.")
+
+        return output
+
+    except Exception as error:
+
+        print(
+            f"Coding Agent failed: {error}"
         )
 
-    return normalise_result(result)
+        return create_error_result(
+            "Coding Agent encountered an error: "
+            + str(error)
+        )
 
 
 # ==================================================
@@ -739,21 +779,25 @@ def general_node(state: AgentState):
     try:
 
         result = general_response(
-            user_query=state["user_request"]
+            user_query=get_user_request(state)
         )
 
-        return normalise_result(result)
+        output = normalise_result(result)
+
+        print("General Agent completed.")
+
+        return output
 
     except Exception as error:
 
-        return {
-            "response": (
-                "The General Agent encountered an error: "
-                + str(error)
-            ),
-            "sources": [],
-            "status": "error"
-        }
+        print(
+            f"General Agent failed: {error}"
+        )
+
+        return create_error_result(
+            "The General Agent encountered an error: "
+            + str(error)
+        )
 
 
 # ==================================================
@@ -762,10 +806,11 @@ def general_node(state: AgentState):
 
 def verification_node(state: AgentState):
     """
-    Perform basic checks on the specialist response.
+    Perform basic structural checks on the
+    specialist agent response.
 
-    These checks verify response structure and routing.
-    They do not independently verify factual accuracy.
+    These checks do not independently verify
+    factual accuracy.
     """
 
     response = state.get(
@@ -808,17 +853,32 @@ def verification_node(state: AgentState):
     # CHECK AGENT ROUTING
     # --------------------------------------------------
 
-    if state.get("selected_agent"):
+    selected_agent = state.get(
+        "selected_agent"
+    )
+
+    if selected_agent in VALID_AGENTS:
 
         checks.append(
-            "Agent route recorded"
+            "Valid agent route recorded"
         )
+
+    else:
+
+        checks.append(
+            "Agent route missing or invalid"
+        )
+
+        if final_status == "success":
+            final_status = "partial"
 
     # --------------------------------------------------
     # CHECK SOURCES
     # --------------------------------------------------
 
-    if state.get("sources"):
+    sources = state.get("sources", [])
+
+    if isinstance(sources, list) and sources:
 
         checks.append(
             "Sources returned by specialist agent"
@@ -833,6 +893,19 @@ def verification_node(state: AgentState):
         checks.append(
             "Document ingestion results recorded"
         )
+
+    # --------------------------------------------------
+    # CHECK RESPONSE STATUS
+    # --------------------------------------------------
+
+    if final_status not in {
+        "success",
+        "error",
+        "partial",
+        "input_required"
+    }:
+
+        final_status = "partial"
 
     print("Verification Node completed.")
 
@@ -858,15 +931,7 @@ def route_to_agent(state: AgentState):
         "general"
     )
 
-    valid_agents = {
-        "document",
-        "vision",
-        "web",
-        "coding",
-        "general"
-    }
-
-    if selected_agent not in valid_agents:
+    if selected_agent not in VALID_AGENTS:
         return "general"
 
     return selected_agent
@@ -879,7 +944,7 @@ def route_to_agent(state: AgentState):
 builder = StateGraph(AgentState)
 
 
-# Register the Orchestrator.
+# Register Orchestrator.
 
 builder.add_node(
     "orchestrator",
@@ -935,7 +1000,7 @@ builder.add_edge(
 )
 
 
-# Route according to the Orchestrator's decision.
+# Route to the selected specialist agent.
 
 builder.add_conditional_edges(
     "orchestrator",
