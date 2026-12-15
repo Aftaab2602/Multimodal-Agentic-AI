@@ -1,9 +1,10 @@
 
 import requests
 import trafilatura
+import ipaddress
 
 from ddgs import DDGS
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urldefrag, urlunparse
 
 from agents.llm_client import ask_qwen
 
@@ -14,9 +15,13 @@ from agents.llm_client import ask_qwen
 
 REQUEST_TIMEOUT = 20
 
-MAX_PAGE_LENGTH = 5000
+MAX_PAGE_LENGTH = 6000
 
 SEARCH_RESULT_LIMIT = 5
+
+MAX_ALLOWED_RESULTS = 10
+
+MIN_EXTRACTED_LENGTH = 100
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -30,56 +35,120 @@ USER_AGENT = (
 
 def validate_url(url):
     """
-    Check whether a URL is valid and uses
-    HTTP or HTTPS.
+    Validate a URL and allow HTTP or HTTPS addresses.
+
+    Reject local hostnames and non-public IP addresses.
     """
 
     if not url:
         return False
 
     try:
+
         parsed_url = urlparse(url)
 
-        return (
-            parsed_url.scheme in ("http", "https")
-            and bool(parsed_url.netloc)
-        )
+        if parsed_url.scheme not in ("http", "https"):
+            return False
+
+        hostname = parsed_url.hostname
+
+        if not hostname:
+            return False
+
+        if parsed_url.username or parsed_url.password:
+            return False
+
+        if hostname.lower() in {
+            "localhost",
+            "localhost.localdomain"
+        }:
+            return False
+
+        try:
+
+            ip = ipaddress.ip_address(hostname)
+
+            if not ip.is_global:
+                return False
+
+        except ValueError:
+            pass
+
+        return True
 
     except Exception:
         return False
 
 
 # ==================================================
-# 3. WEB SEARCH
+# 3. URL NORMALISATION
+# ==================================================
+
+def normalize_url(url):
+    """
+    Remove fragments and unnecessary trailing slashes
+    to help identify duplicate URLs.
+    """
+
+    if not validate_url(url):
+        return None
+
+    try:
+
+        url = urldefrag(url)[0]
+
+        parsed = urlparse(url)
+
+        normalized = urlunparse((
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            parsed.path.rstrip("/") or "/",
+            parsed.params,
+            parsed.query,
+            ""
+        ))
+
+        return normalized
+
+    except Exception:
+        return None
+
+
+# ==================================================
+# 4. WEB SEARCH
 # ==================================================
 
 def search_web(query, max_results=SEARCH_RESULT_LIMIT):
     """
-    Search DuckDuckGo with a retry and a simpler
-    query fallback.
+    Search DuckDuckGo and return cleaned search results.
 
     Returns:
-        list:
-            Search results containing title, URL
-            and snippet.
+        list: Search results containing title, URL and snippet.
 
-        dict:
-            Error information if the search fails.
+        dict: Error information if the search fails.
     """
 
     if not query or not query.strip():
+
         return {
             "error": "Please provide a search query."
         }
 
-    # Try the original query first, followed by
-    # a shorter version if necessary.
+    try:
+        max_results = int(max_results)
+    except (TypeError, ValueError):
+        max_results = SEARCH_RESULT_LIMIT
+
+    max_results = max(
+        1,
+        min(max_results, MAX_ALLOWED_RESULTS)
+    )
+
     queries = [
         query.strip(),
         " ".join(query.split()[:7])
     ]
 
-    # Remove duplicate queries.
     queries = list(dict.fromkeys(queries))
 
     errors = []
@@ -103,17 +172,35 @@ def search_web(query, max_results=SEARCH_RESULT_LIMIT):
 
             cleaned_results = []
 
+            seen_urls = set()
+
             for result in results:
 
-                url = result.get("href", "")
+                url = normalize_url(
+                    result.get("href", "")
+                )
 
-                if not validate_url(url):
+                if not url:
                     continue
 
+                if url in seen_urls:
+                    continue
+
+                seen_urls.add(url)
+
                 cleaned_results.append({
-                    "title": result.get("title", "Untitled"),
+
+                    "title": (
+                        result.get("title")
+                        or "Untitled"
+                    ),
+
                     "url": url,
-                    "snippet": result.get("body", "")
+
+                    "snippet": (
+                        result.get("body") or ""
+                    ).strip()
+
                 })
 
             if cleaned_results:
@@ -140,7 +227,7 @@ def search_web(query, max_results=SEARCH_RESULT_LIMIT):
 
 
 # ==================================================
-# 4. WEBPAGE EXTRACTION
+# 5. WEBPAGE EXTRACTION
 # ==================================================
 
 def extract_webpage(url):
@@ -148,23 +235,23 @@ def extract_webpage(url):
     Download a webpage and extract its readable text.
 
     Returns:
-        str:
-            Extracted webpage content.
+        str: Extracted webpage content.
 
-        None:
-            If the webpage cannot be accessed
-            or its content cannot be extracted.
+        None: If extraction is unsuccessful.
     """
 
     if not validate_url(url):
         return None
 
     headers = {
+
         "User-Agent": USER_AGENT,
+
         "Accept": (
             "text/html,application/xhtml+xml,"
             "application/xml;q=0.9,*/*;q=0.8"
         )
+
     }
 
     try:
@@ -176,34 +263,41 @@ def extract_webpage(url):
             allow_redirects=True
         )
 
-        response.raise_for_status()
+        try:
 
-        # Check the final redirected URL as well.
-        if not validate_url(response.url):
+            response.raise_for_status()
+
+            # Validate the final redirected address.
+            if not validate_url(response.url):
+                return None
+
+            content_type = response.headers.get(
+                "Content-Type", ""
+            ).lower()
+
+            if "text/html" not in content_type:
+                return None
+
+            extracted_text = trafilatura.extract(
+                response.text,
+                url=response.url,
+                include_comments=False,
+                include_tables=True,
+                favor_precision=True
+            )
+
+            if (
+                extracted_text
+                and len(extracted_text.strip())
+                >= MIN_EXTRACTED_LENGTH
+            ):
+
+                return extracted_text.strip()
+
             return None
 
-        content_type = response.headers.get(
-            "Content-Type", ""
-        ).lower()
-
-        if "text/html" not in content_type:
-            return None
-
-        extracted_text = trafilatura.extract(
-            response.text,
-            url=response.url,
-            include_comments=False,
-            include_tables=True
-        )
-
-        if (
-            extracted_text
-            and len(extracted_text.strip()) >= 100
-        ):
-
-            return extracted_text.strip()
-
-        return None
+        finally:
+            response.close()
 
     except requests.RequestException as error:
 
@@ -223,20 +317,18 @@ def extract_webpage(url):
 
 
 # ==================================================
-# 5. RESEARCH MATERIAL COLLECTION
+# 6. RESEARCH MATERIAL COLLECTION
 # ==================================================
 
 def collect_research_material(search_results):
     """
-    Extract available webpage content and use
-    search-result snippets as a fallback.
+    Collect webpage content and use search snippets
+    as a fallback when webpage extraction fails.
 
     Returns:
-        research_material:
-            Collected evidence for the LLM.
+        research_material: Evidence for the LLM.
 
-        sources:
-            Source information for the final response.
+        sources: Source information for the response.
     """
 
     research_material = []
@@ -245,11 +337,14 @@ def collect_research_material(search_results):
 
     for result in search_results:
 
-        title = result["title"]
+        title = result.get("title", "Untitled")
 
-        url = result["url"]
+        url = result.get("url", "")
 
-        snippet = result["snippet"]
+        snippet = result.get("snippet", "")
+
+        if not validate_url(url):
+            continue
 
         webpage_text = extract_webpage(url)
 
@@ -274,29 +369,37 @@ def collect_research_material(search_results):
             continue
 
         research_material.append({
+
             "title": title,
+
             "url": url,
+
             "content": evidence,
+
             "access_type": access_type
+
         })
 
         sources.append({
+
             "title": title,
+
             "url": url,
+
             "access_type": access_type
+
         })
 
     return research_material, sources
 
 
 # ==================================================
-# 6. RESEARCH PROMPT
+# 7. RESEARCH PROMPT
 # ==================================================
 
 def create_research_prompt(query, research_material):
     """
-    Prepare the collected evidence and research
-    instructions for Qwen3.
+    Prepare evidence and instructions for Qwen3.
     """
 
     research_context = ""
@@ -307,80 +410,125 @@ def create_research_prompt(query, research_material):
     ):
 
         research_context += (
+
             f"\n\nSOURCE {index}"
+
             f"\nTitle: {item['title']}"
+
             f"\nURL: {item['url']}"
+
             f"\nEvidence type: {item['access_type']}"
+
             f"\nContent: {item['content']}"
+
         )
 
     prompt = f"""
-You are a careful web research assistant.
+You are a careful and evidence-based web research assistant.
 
-RESEARCH QUESTION:
+Your task is to answer the user's exact research question
+using the supplied web research material.
+
+==================================================
+RESEARCH QUESTION
+==================================================
 
 {query}
 
 
-RETRIEVED RESEARCH MATERIAL:
+==================================================
+RETRIEVED RESEARCH MATERIAL
+==================================================
 
 {research_context}
 
 
-INSTRUCTIONS:
+==================================================
+RESEARCH INSTRUCTIONS
+==================================================
 
-1. Answer the research question using the supplied evidence.
+1. Focus directly on the user's exact question.
 
-2. Do not invent facts, statistics, examples or references.
+2. Do not replace the question with a broader or
+   unrelated topic.
 
-3. Distinguish between information extracted from full webpages
-   and information available only through search snippets.
+3. Use the supplied research material as your
+   primary evidence.
 
-4. Do not treat search-result snippets as complete articles.
+4. Do not invent facts, statistics, examples,
+   publication dates or references.
 
-5. If the available evidence is insufficient, clearly explain
+5. Distinguish between full webpage content
+   and search-result snippets.
+
+6. Do not treat search snippets as complete articles.
+
+7. Only make claims supported by the supplied evidence.
+
+8. If the evidence is insufficient, clearly explain
    what information is missing.
 
-6. Do not claim that a source supports a statement unless
-   the supplied content provides evidence for it.
+9. If sources disagree, identify the disagreement
+   rather than silently choosing one version.
 
-7. Organise the response using appropriate headings
-   and concise explanations.
+10. Use appropriate headings and structured paragraphs.
 
-8. Mention relevant source titles when discussing findings.
+11. Mention source titles when discussing important findings.
 
-9. Do not invent publication dates, author names or citations.
+12. Do not claim to have accessed or read a full webpage
+    when only its search-result snippet was available.
 
-10. Identify any conflicting information between sources
-    rather than silently choosing one version.
+13. Separate factual findings from your own interpretation.
+
+14. Do not include unsupported citations or source details.
+
+15. Avoid unnecessary repetition and generic explanations.
+
+==================================================
+EXPECTED RESPONSE
+==================================================
+
+Provide:
+
+- A direct answer to the research question.
+- Important findings supported by the evidence.
+- Relevant explanations and comparisons, where appropriate.
+- Any limitations in the available evidence.
+- Source titles and URLs where relevant.
+
+Write clearly, accurately and professionally.
 """
 
     return prompt
 
 
 # ==================================================
-# 7. MAIN WEB RESEARCH FUNCTION
+# 8. MAIN WEB RESEARCH FUNCTION
 # ==================================================
 
 def research_topic(query, max_results=SEARCH_RESULT_LIMIT):
     """
-    Search the web, extract available webpage content
-    and generate an evidence-based answer using Qwen3.
-
-    Parameters:
-        query:
-            The user's research question.
-
-        max_results:
-            Maximum number of search results.
+    Search the web, extract evidence and generate
+    an answer using Qwen3.
 
     Returns:
-        dict:
-            answer, sources and status.
+        dict containing answer, sources and status.
     """
 
+    if not query or not query.strip():
+
+        return {
+
+            "answer": "Please provide a research question.",
+
+            "sources": [],
+
+            "status": "invalid_query"
+
+        }
+
     # --------------------------------------------------
-    # Step 1: Search DuckDuckGo
+    # STEP 1: WEB SEARCH
     # --------------------------------------------------
 
     search_results = search_web(
@@ -391,6 +539,7 @@ def research_topic(query, max_results=SEARCH_RESULT_LIMIT):
     if isinstance(search_results, dict):
 
         return {
+
             "answer": (
                 "Web search failed: "
                 + search_results.get(
@@ -398,20 +547,27 @@ def research_topic(query, max_results=SEARCH_RESULT_LIMIT):
                     "Unknown search error."
                 )
             ),
+
             "sources": [],
+
             "status": "search_failed"
+
         }
 
     if not search_results:
 
         return {
+
             "answer": "No usable search results were found.",
+
             "sources": [],
+
             "status": "no_results"
+
         }
 
     # --------------------------------------------------
-    # Step 2: Extract webpage evidence
+    # STEP 2: COLLECT WEBPAGE EVIDENCE
     # --------------------------------------------------
 
     research_material, sources = (
@@ -421,17 +577,21 @@ def research_topic(query, max_results=SEARCH_RESULT_LIMIT):
     if not research_material:
 
         return {
+
             "answer": (
                 "Search results were found, but no readable "
                 "webpage content or usable search snippets "
                 "were available."
             ),
+
             "sources": [],
+
             "status": "no_readable_evidence"
+
         }
 
     # --------------------------------------------------
-    # Step 3: Prepare research prompt
+    # STEP 3: CREATE RESEARCH PROMPT
     # --------------------------------------------------
 
     prompt = create_research_prompt(
@@ -440,79 +600,103 @@ def research_topic(query, max_results=SEARCH_RESULT_LIMIT):
     )
 
     # --------------------------------------------------
-    # Step 4: Generate answer using Qwen3
+    # STEP 4: GENERATE ANSWER USING QWEN
     # --------------------------------------------------
 
     try:
 
         answer = ask_qwen(
             prompt=prompt,
-            max_tokens=800,
+            max_tokens=1800,
             thinking=False
         )
 
-        if not answer or not answer.strip():
+        if not isinstance(answer, str) or not answer.strip():
 
             return {
+
                 "answer": (
-                    "The web research was completed, "
-                    "but the language model returned "
-                    "an empty response."
+                    "Web research was completed, but the "
+                    "language model returned an empty response."
                 ),
+
                 "sources": sources,
+
                 "status": "empty_response"
+
             }
 
         return {
-            "answer": answer,
+
+            "answer": answer.strip(),
+
             "sources": sources,
+
             "status": "success"
+
         }
 
     except Exception as error:
 
         return {
+
             "answer": (
-                "The web research material was collected, "
+                "Web research material was collected, "
                 "but answer generation failed: "
                 + str(error)
             ),
+
             "sources": sources,
+
             "status": "generation_failed"
+
         }
 
 
 # ==================================================
-# 8. MODULE TEST
+# 9. MODULE INFORMATION
+# ==================================================
+
+def get_web_agent_info():
+    """
+    Return Web Research Agent configuration.
+    """
+
+    return {
+
+        "agent": "web_research",
+
+        "search_engine": "DuckDuckGo",
+
+        "extraction_engine": "Trafilatura",
+
+        "search_result_limit": SEARCH_RESULT_LIMIT,
+
+        "maximum_results": MAX_ALLOWED_RESULTS,
+
+        "maximum_page_length": MAX_PAGE_LENGTH,
+
+        "status": "configured"
+
+    }
+
+
+# ==================================================
+# 10. MODULE TEST
 # ==================================================
 
 if __name__ == "__main__":
 
     print("Web Research Agent loaded successfully!")
 
-    test_query = (
-        "Recent developments in Retrieval-Augmented Generation "
-        "and multi-agent AI systems"
+    print(
+        f"Search engine: DuckDuckGo"
     )
 
-    print("\nTesting Web Research Agent...")
-    print(f"Research query: {test_query}")
-
-    result = research_topic(
-        query=test_query,
-        max_results=5
+    print(
+        f"Extraction engine: Trafilatura"
     )
 
-    print("\nSTATUS:")
-    print(result["status"])
-
-    print("\nANSWER:")
-    print(result["answer"])
-
-    print("\nSOURCES:")
-
-    for source in result["sources"]:
-
-        print(f"\nTitle: {source['title']}")
-        print(f"URL: {source['url']}")
-        print(f"Access: {source['access_type']}")
+    print(
+        f"Maximum search results: {MAX_ALLOWED_RESULTS}"
+    )
