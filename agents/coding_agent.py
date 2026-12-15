@@ -1,6 +1,4 @@
 
-%%writefile /kaggle/working/Multimodal_Agentic_AI/agents/coding_agent.py
-
 from agents.llm_client import ask_qwen
 
 
