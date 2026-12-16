@@ -632,10 +632,14 @@ def retrieve_document_chunks(
     else:
         return [], []
 
-    # Count chunks matching the selected documents.
-    filtered_count = collection.count(
-        where=metadata_filter
+    # Retrieve metadata for the selected documents to count
+    # only the chunks matching the metadata filter.
+    filtered_results = collection.get(
+        where=metadata_filter,
+        include=["metadatas"]
     )
+
+    filtered_count = len(filtered_results["ids"])
 
     if filtered_count == 0:
         return [], []
